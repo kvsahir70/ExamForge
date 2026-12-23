@@ -527,7 +527,7 @@ def _referenced(db: Session, question_ids: list[int]) -> set[int]:
     return used
 
 
-def save_questions(db: Session, doc: Document, questions: list[MergedQuestion]) -> dict:
+def save_questions(db: Session, doc: Document, questions: list[MergedQuestion], source_path: str) -> dict:
     """Upsert by (section, number): question ids stay stable across re-extraction, so tests, attempts and
     PYQ progress keep pointing at the same rows, and a question a person edited is never overwritten."""
     existing = db.scalars(select(Question).where(Question.document_id == doc.id).order_by(Question.order_index)).all()
@@ -542,11 +542,14 @@ def save_questions(db: Session, doc: Document, questions: list[MergedQuestion]) 
         stem_images, option_images = [], {}
         for i, fig in enumerate(mq.figures):
             rel = f"figures/doc_{doc.id}/q{order:04d}_{i}.png"
-            if crop_figure(doc.file_path, fig.page, fig.box_2d, storage.public_dir() / rel):
-                if fig.option_label:
-                    option_images[fig.option_label] = rel
-                else:
-                    stem_images.append({"path": rel, "caption": fig.caption})
+            with storage.figure_destination(rel) as destination:
+                if crop_figure(source_path, fig.page, fig.box_2d, destination):
+                    if storage.database_enabled():
+                        storage.put_asset(db, doc.id, rel, destination.read_bytes())
+                    if fig.option_label:
+                        option_images[fig.option_label] = rel
+                    else:
+                        stem_images.append({"path": rel, "caption": fig.caption})
         values = dict(
             exam_id=doc.exam_id,
             order_index=order,
@@ -676,6 +679,13 @@ class JobCanceled(Exception):
 
 
 def run_job(db: Session, job: ExtractionJob, provider: ExtractionProvider | None = None) -> None:
+    with storage.pdf_source(db, job.document) as source_path:
+        _run_job(db, job, source_path, provider)
+
+
+def _run_job(
+    db: Session, job: ExtractionJob, source_path: str, provider: ExtractionProvider | None
+) -> None:
     from app.services.publish import publish_document
 
     settings = get_settings()
@@ -702,7 +712,7 @@ def run_job(db: Session, job: ExtractionJob, provider: ExtractionProvider | None
         expected = None
         if paper is not None:
             expected = [n for n in db.scalars(select(Question.number).where(Question.document_id == paper.id))] or None
-        entries, stats = extract_solutions_document(doc.file_path, provider, settings, progress, cache, expected)
+        entries, stats = extract_solutions_document(source_path, provider, settings, progress, cache, expected)
         doc.answer_key = entries
         if paper is not None:
             progress("applying", 0.9)
@@ -717,12 +727,12 @@ def run_job(db: Session, job: ExtractionJob, provider: ExtractionProvider | None
         for s in linked_solutions(db, doc)
         if s.answer_key
     ]
-    profile, questions, stats = extract_document(doc.file_path, provider, settings, progress, cache, solution_keys)
+    profile, questions, stats = extract_document(source_path, provider, settings, progress, cache, solution_keys)
     progress("saving", 0.92)
     doc.profile = profile.model_dump(exclude_none=True)
     if doc.year is None and profile.year:
         doc.year = profile.year
-    stats["saved"] = save_questions(db, doc, questions)
+    stats["saved"] = save_questions(db, doc, questions, source_path)
     stats["published"] = publish_document(db, doc)
     job.stats = stats
     db.commit()
