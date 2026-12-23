@@ -93,7 +93,7 @@ export default function ResultsPage() {
       </Reveal>
 
       <div className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <StatCard label="Accuracy" value={`${r.accuracy}%`} icon={<Target className="h-4 w-4" />} sub={`${r.correct} of ${r.attempted} attempted`} />
+        <StatCard label="Accuracy" value={`${r.accuracy}%`} icon={<Target className="h-4 w-4" />} sub={`${r.correct} correct out of ${r.attempted} attempted`} />
         <StatCard
           label="Time taken"
           value={formatDuration(r.time_seconds)}
