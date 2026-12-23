@@ -87,6 +87,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design. In short:
 ```bash
 cd backend && pytest                       # SQLite, disk storage
 STORAGE_BACKEND=database pytest             # SQLite, persistent database file storage
+STORAGE_BACKEND=s3 pytest                   # SQLite, mocked S3 storage
 TEST_DATABASE_URL=postgresql+psycopg://exam:exam@localhost:5432/exam_test pytest   # Postgres (wipes it)
 cd frontend && npx tsc --noEmit && npm run lint && npm run build
 ```
@@ -99,13 +100,13 @@ grading/analytics → PYQ bank → dashboard → permissions.
 
 Frontend on Vercel, backend on Render: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). The API cannot run
 as a normal Vercel function without an architectural redesign — it needs a long-lived extraction worker.
-The included free-tier Render blueprint uses PostgreSQL-backed storage for PDFs and figures.
+The included free-tier Render blueprint uses private S3-compatible object storage for PDFs and figures.
 
 ## Production notes
 
 - Run extraction workers separately: `python -m app.worker`. They claim jobs with
   `SELECT … FOR UPDATE SKIP LOCKED`, so you can run as many as you like against one Postgres.
-- Local development uses disk storage. The free-tier Render blueprint uses `STORAGE_BACKEND=database`; monitor database storage usage and move large document collections to object storage.
+- Local development uses disk storage. The free-tier Render blueprint uses `STORAGE_BACKEND=s3`; monitor object storage, database and egress quotas.
 - Tables are created with `create_all` on startup; add Alembic migrations before the first schema change
   in production.
 - Set a strong `JWT_SECRET`, real admin credentials and `CORS_ORIGINS`.

@@ -1,5 +1,5 @@
-# Free-tier deployment: PostgreSQL persists PDFs and cropped figures.
-# Configure DATABASE_URL, GEMINI_API_KEY, ADMIN_EMAIL, ADMIN_PASSWORD, and CORS_ORIGINS in Render.
+# Free-tier deployment: PostgreSQL stores records; private S3 storage holds PDFs and figures.
+# Configure database, storage, Gemini, admin credentials and CORS in Render.
 services:
   - type: web
     name: examforge-api
@@ -15,7 +15,17 @@ services:
       - key: JWT_SECRET
         generateValue: true
       - key: STORAGE_BACKEND
-        value: database
+        value: s3
+      - key: S3_ENDPOINT_URL
+        sync: false
+      - key: S3_REGION
+        value: us-east-2
+      - key: S3_BUCKET
+        value: examforge-assets
+      - key: S3_ACCESS_KEY_ID
+        sync: false
+      - key: S3_SECRET_ACCESS_KEY
+        sync: false
       - key: STORAGE_DIR
         value: /tmp/examforge
       - key: EMBEDDED_WORKER
