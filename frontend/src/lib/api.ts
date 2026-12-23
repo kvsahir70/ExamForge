@@ -36,7 +36,26 @@ export async function api<T>(path: string, init: RequestInit & { json?: unknown 
     headers.set("Content-Type", "application/json");
     body = JSON.stringify(init.json);
   }
-  const res = await fetch(`${API_URL}${path}`, { ...init, headers, body });
+  // Keep multipart uploads direct so large papers bypass proxy size limits.
+  const proxy = process.env.NEXT_PUBLIC_API_URL && /^https?:\/\//.test(API_URL)
+    && path.startsWith("/api/") && !(body instanceof FormData);
+  const url = proxy ? path : API_URL + path;
+  const login = path === "/api/auth/login";
+  const retries = login || path === "/api/auth/me" ? 2 : 0;
+  let res: Response;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      res = await fetch(url, { ...init, headers, body, cache: "no-store",
+        signal: init.signal ?? (retries ? AbortSignal.timeout(30000) : undefined) });
+      if (![502, 503, 504].includes(res.status)) break;
+    } catch (error) {
+      if (init.signal?.aborted) throw error;
+    }
+    if (attempt >= retries) {
+      throw new ApiError(0, "Cannot reach ExamForge. Check your connection and try again in a minute.");
+    }
+    await new Promise(resolve => setTimeout(resolve, 1500 * (attempt + 1)));
+  }
   if (!res.ok) {
     let detail = res.statusText;
     try {
