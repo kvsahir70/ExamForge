@@ -5,6 +5,7 @@ signed-in user can correct a published question.
 """
 
 import hashlib
+import logging
 import re
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
@@ -164,8 +165,9 @@ async def upload_document(
             pages = pdf.page_count
     except Exception:
         raise HTTPException(400, "Could not open this PDF (corrupt or password protected?)")
-    if storage.database_enabled():
-        path, digest = storage.DATABASE_PDF, hashlib.sha256(data).hexdigest()
+    if storage.durable_enabled():
+        path = storage.OBJECT_PDF if storage.object_enabled() else storage.DATABASE_PDF
+        digest = hashlib.sha256(data).hexdigest()
     else:
         path, digest = storage.save_pdf(data)
 
@@ -193,7 +195,7 @@ async def upload_document(
     )
     db.add(doc)
     db.flush()
-    if storage.database_enabled():
+    if storage.durable_enabled():
         storage.put_asset(db, doc.id, storage.PDF_KEY, data)
     db.add(ExtractionJob(document_id=doc.id))
     db.commit()
@@ -256,6 +258,11 @@ def cancel_extraction(doc_id: int, db: Session = Depends(get_db), _: User = Depe
 def delete_document(doc_id: int, db: Session = Depends(get_db), _: User = Depends(require_admin)):
     db.delete(_get_doc(db, doc_id))
     db.commit()
+    try:
+        storage.delete_objects(doc_id)
+    except Exception:
+        # A remote storage failure must not undo the already committed SQL deletion.
+        logging.getLogger(__name__).exception("Could not clean up object storage for document %s", doc_id)
 
 
 @router.get("/documents/{doc_id}/pages/{page}.png")
