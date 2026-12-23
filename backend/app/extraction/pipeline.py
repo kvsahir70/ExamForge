@@ -544,7 +544,7 @@ def save_questions(db: Session, doc: Document, questions: list[MergedQuestion], 
             rel = f"figures/doc_{doc.id}/q{order:04d}_{i}.png"
             with storage.figure_destination(rel) as destination:
                 if crop_figure(source_path, fig.page, fig.box_2d, destination):
-                    if storage.database_enabled():
+                    if storage.durable_enabled():
                         storage.put_asset(db, doc.id, rel, destination.read_bytes())
                     if fig.option_label:
                         option_images[fig.option_label] = rel
