@@ -4,6 +4,7 @@ Extraction publishes automatically (see app/services/publish.py); admins manage 
 signed-in user can correct a published question.
 """
 
+import hashlib
 import re
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
@@ -16,7 +17,6 @@ from sqlalchemy.orm import Session
 from app import storage
 from app.config import get_settings
 from app.db import get_db
-from app.extraction.pdf import page_count
 from app.models import (
     Attempt,
     AttemptStatus,
@@ -157,11 +157,17 @@ async def upload_document(
             raise HTTPException(400, "Choose the question paper these solutions belong to")
         exam_id = exam_id or paper.exam_id
         year = year or paper.year
-    path, digest = storage.save_pdf(data)
     try:
-        pages = page_count(path)
+        with pymupdf.open(stream=data, filetype="pdf") as pdf:
+            if pdf.needs_pass or not pdf.page_count:
+                raise ValueError("Unreadable PDF")
+            pages = pdf.page_count
     except Exception:
         raise HTTPException(400, "Could not open this PDF (corrupt or password protected?)")
+    if storage.database_enabled():
+        path, digest = storage.DATABASE_PDF, hashlib.sha256(data).hexdigest()
+    else:
+        path, digest = storage.save_pdf(data)
 
     inst = None
     if institution and institution.strip():
@@ -187,6 +193,8 @@ async def upload_document(
     )
     db.add(doc)
     db.flush()
+    if storage.database_enabled():
+        storage.put_asset(db, doc.id, storage.PDF_KEY, data)
     db.add(ExtractionJob(document_id=doc.id))
     db.commit()
     db.refresh(doc)
@@ -256,7 +264,7 @@ def page_image(doc_id: int, page: int, db: Session = Depends(get_db), _: User = 
     doc = _get_doc(db, doc_id)
     if not 1 <= page <= doc.page_count:
         raise HTTPException(404, "Page out of range")
-    with pymupdf.open(doc.file_path) as pdf:
+    with storage.pdf_source(db, doc) as source, pymupdf.open(source) as pdf:
         png = pdf[page - 1].get_pixmap(dpi=110).tobytes("png")
     return Response(png, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
 
