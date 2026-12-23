@@ -11,7 +11,7 @@ from app import storage
 from app.api import auth, dashboard, documents, mistakes, pyq, tests
 from app.config import get_settings
 from app.db import Base, SessionLocal, add_missing_columns, engine, get_db
-from app.models import Role, User
+from app.models import Document, Role, User
 from app.security import hash_password
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -58,12 +58,12 @@ app.add_middleware(
 )
 for module in (auth, documents, tests, pyq, dashboard, mistakes):
     app.include_router(module.router)
-if storage.database_enabled():
+if storage.durable_enabled():
     @app.get("/files/figures/doc_{document_id}/{filename}")
     def public_figure(document_id: int, filename: str, db: Session = Depends(get_db)):
         import re
 
-        if not re.fullmatch(r"q[0-9]+_[0-9]+\.png", filename):
+        if not re.fullmatch(r"q[0-9]+_[0-9]+\.png", filename) or db.get(Document, document_id) is None:
             raise HTTPException(404, "Figure not found")
         key = f"figures/doc_{document_id}/{filename}"
         data = storage.get_asset(db, document_id, key)

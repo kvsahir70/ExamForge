@@ -13,7 +13,12 @@ class Settings(BaseSettings):
     jwt_secret: str = "change-me-in-production-use-32+-random-bytes"
     jwt_expiry_minutes: int = 60 * 24 * 7
     storage_dir: str = "./storage"
-    storage_backend: Literal["disk", "database"] = "disk"
+    storage_backend: Literal["disk", "database", "s3"] = "disk"
+    s3_endpoint_url: str = ""
+    s3_region: str = "us-east-2"
+    s3_bucket: str = "examforge-assets"
+    s3_access_key_id: str = ""
+    s3_secret_access_key: str = ""
     # NoDecode: take the raw env string so `_split_origins` can accept a plain comma-separated list.
     cors_origins: Annotated[list[str], NoDecode] = ["http://localhost:3000"]
     # Run an extraction worker thread inside the API process (local dev). Use `python -m app.worker` in prod.
