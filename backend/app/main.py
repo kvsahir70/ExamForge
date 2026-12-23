@@ -1,15 +1,16 @@
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from app import storage
 from app.api import auth, dashboard, documents, mistakes, pyq, tests
 from app.config import get_settings
-from app.db import Base, SessionLocal, add_missing_columns, engine
+from app.db import Base, SessionLocal, add_missing_columns, engine, get_db
 from app.models import Role, User
 from app.security import hash_password
 
@@ -57,7 +58,20 @@ app.add_middleware(
 )
 for module in (auth, documents, tests, pyq, dashboard, mistakes):
     app.include_router(module.router)
-app.mount("/files", StaticFiles(directory=storage.public_dir()), name="files")
+if storage.database_enabled():
+    @app.get("/files/figures/doc_{document_id}/{filename}")
+    def public_figure(document_id: int, filename: str, db: Session = Depends(get_db)):
+        import re
+
+        if not re.fullmatch(r"q[0-9]+_[0-9]+\.png", filename):
+            raise HTTPException(404, "Figure not found")
+        key = f"figures/doc_{document_id}/{filename}"
+        data = storage.get_asset(db, document_id, key)
+        if data is None:
+            raise HTTPException(404, "Figure not found")
+        return Response(data, media_type="image/png", headers={"Cache-Control": "public, max-age=300"})
+else:
+    app.mount("/files", StaticFiles(directory=storage.public_dir()), name="files")
 
 
 @app.get("/api/health")

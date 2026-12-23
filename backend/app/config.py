@@ -1,6 +1,6 @@
 import json
 from functools import lru_cache
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -13,6 +13,7 @@ class Settings(BaseSettings):
     jwt_secret: str = "change-me-in-production-use-32+-random-bytes"
     jwt_expiry_minutes: int = 60 * 24 * 7
     storage_dir: str = "./storage"
+    storage_backend: Literal["disk", "database"] = "disk"
     # NoDecode: take the raw env string so `_split_origins` can accept a plain comma-separated list.
     cors_origins: Annotated[list[str], NoDecode] = ["http://localhost:3000"]
     # Run an extraction worker thread inside the API process (local dev). Use `python -m app.worker` in prod.

@@ -21,6 +21,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -141,6 +142,18 @@ class Document(Base):
         back_populates="document", order_by="ExtractionJob.id", cascade="all, delete-orphan", passive_deletes=True
     )
     solutions_for: Mapped["Document | None"] = relationship(remote_side="Document.id", foreign_keys=[solutions_for_id])
+
+
+class DocumentAsset(Base):
+    """Persistent PDF and figure bytes, optional for diskless deployments."""
+
+    __tablename__ = "document_assets"
+
+    document_id: Mapped[int] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), primary_key=True
+    )
+    key: Mapped[str] = mapped_column(String(512), primary_key=True)
+    data: Mapped[bytes] = mapped_column(LargeBinary, deferred=True)
 
 
 class ExtractionJob(Base):
