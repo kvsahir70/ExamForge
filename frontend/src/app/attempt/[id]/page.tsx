@@ -85,14 +85,29 @@ export default function AttemptPage() {
   const queue = useRef<Promise<unknown>>(Promise.resolve());
   const activeSince = useRef(0);
   const debounce = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pending = useRef<(() => void) | null>(null);
   const submitted = useRef(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const unsaved = useRef(new Map<number, Response>());
+
+  const flushResponse = useCallback(() => {
+    if (debounce.current !== null) clearTimeout(debounce.current);
+    debounce.current = null;
+    const send = pending.current;
+    pending.current = null;
+    send?.();
+  }, []);
 
   const save = useCallback(
     (qid: number, body: Record<string, unknown>) => {
       // Serialise writes so responses never arrive out of order.
       queue.current = queue.current
         .then(() => api(`/api/attempts/${id}/answers/${qid}`, { method: "PUT", json: body }))
+        .then(() => {
+          if ("response" in body) unsaved.current.delete(qid);
+        })
         .catch((e) => {
+          if ("response" in body) unsaved.current.set(qid, body.response as Response);
           if (e?.status === 409) router.replace(`/results/${id}`);
         });
       return queue.current;
@@ -144,7 +159,12 @@ export default function AttemptPage() {
   // Periodically bank time, and when the tab is hidden.
   useEffect(() => {
     const t = setInterval(flushTime, 30000);
-    const onHide = () => document.visibilityState === "hidden" && flushTime();
+    const onHide = () => {
+      if (document.visibilityState === "hidden") {
+        flushResponse();
+        flushTime();
+      }
+    };
     document.addEventListener("visibilitychange", onHide);
     const warn = (e: BeforeUnloadEvent) => {
       if (!submitted.current) e.preventDefault();
@@ -155,24 +175,27 @@ export default function AttemptPage() {
       document.removeEventListener("visibilitychange", onHide);
       window.removeEventListener("beforeunload", warn);
     };
-  }, [flushTime]);
+  }, [flushTime, flushResponse]);
 
   const go = (i: number) => {
-    if (i < 0 || i >= questions.length || i === index) return;
+    if (i < 0 || i >= questions.length) return;
+    setPaletteOpen(false);
+    if (i === index) return;
+    flushResponse();
     flushTime();
     setQuestions((qs) => markVisited(qs, i));
     setIndex(i);
-    setPaletteOpen(false);
   };
 
   const setResponse = (r: Response) => {
     if (!current) return;
     setQuestions((qs) => qs.map((q) => (q.question_id === current.question_id ? { ...q, response: r } : q)));
-    if (debounce.current) clearTimeout(debounce.current);
+    if (debounce.current !== null) clearTimeout(debounce.current);
     const qid = current.question_id;
     const send = () => save(qid, { response: r });
-    if (current.type === "numerical") debounce.current = setTimeout(send, 500);
-    else void send();
+    pending.current = send;
+    if (current.type === "numerical") debounce.current = setTimeout(flushResponse, 500);
+    else flushResponse();
   };
 
   const toggleMark = () => {
@@ -186,17 +209,24 @@ export default function AttemptPage() {
     if (submitted.current) return;
     submitted.current = true;
     setSubmitting(true);
+    setSubmitError(null);
+    flushResponse();
     flushTime();
     try {
       await queue.current;
+      // Replay only the latest failed response. Time deltas are not idempotent.
+      for (const [qid, response] of unsaved.current) void save(qid, { response });
+      await queue.current;
+      if (unsaved.current.size) throw new Error("Some answers could not be saved. Check your connection and retry submission.");
       await api(`/api/attempts/${id}/submit`, { method: "POST" });
       router.replace(`/results/${id}`);
     } catch (e) {
       submitted.current = false;
       setSubmitting(false);
-      setError(e instanceof Error ? e.message : String(e));
+      setSubmitError(e instanceof Error ? e.message : String(e));
+      setConfirm(true);
     }
-  }, [flushTime, id, router]);
+  }, [flushResponse, flushTime, id, router, save]);
 
   const sections = useMemo(() => {
     const map = new Map<string, number[]>();
@@ -260,7 +290,7 @@ export default function AttemptPage() {
           <Button size="sm" variant="secondary" className="lg:hidden" onClick={() => setPaletteOpen(true)} aria-label="Question palette">
             <LayoutGrid className="h-4 w-4" />
           </Button>
-          <Button size="sm" onClick={() => setConfirm(true)}>
+          <Button size="sm" aria-label="Submit" onClick={() => setConfirm(true)}>
             <Send className="h-4 w-4" /> <span className="hidden sm:inline">Submit</span>
           </Button>
         </div>
@@ -382,8 +412,9 @@ export default function AttemptPage() {
                     <div className="text-[11px] text-muted">Unanswered</div>
                   </div>
                 </div>
+                {submitError && <div role="alert" className="mt-4"><ErrorNote message={submitError} /></div>}
                 <div className="mt-6 flex justify-end gap-2">
-                  <Button variant="secondary" onClick={() => setConfirm(false)}>
+                  <Button variant="secondary" disabled={submitting} onClick={() => setConfirm(false)}>
                     Keep going
                   </Button>
                   <Button onClick={submit} loading={submitting}>
