@@ -12,7 +12,7 @@ export const useTheme = () => useContext(ThemeContext);
 function SmoothScroll() {
   useEffect(() => {
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    const lenis = new Lenis({ duration: 1.05, smoothWheel: true });
+    const lenis = new Lenis({ duration: 1.05, smoothWheel: true, allowNestedScroll: true });
     let raf = 0;
     const loop = (t: number) => {
       lenis.raf(t);
