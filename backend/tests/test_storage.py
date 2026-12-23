@@ -7,8 +7,8 @@ from app.db import SessionLocal
 from app.models import Document, DocumentAsset
 
 
-@pytest.mark.skipif(not storage.database_enabled(), reason="Run with STORAGE_BACKEND=database")
-def test_database_pdf_and_figure_survive_without_files(client, admin_headers, sample_pdf):
+@pytest.mark.skipif(not storage.durable_enabled(), reason="Run with STORAGE_BACKEND=database or s3")
+def test_durable_pdf_and_figure_survive_without_files(client, admin_headers, sample_pdf):
     uploaded = client.post(
         "/api/documents",
         data={"title": "Storage regression", "kind": "pyq"},
@@ -19,7 +19,9 @@ def test_database_pdf_and_figure_survive_without_files(client, admin_headers, sa
     doc_id = uploaded.json()["id"]
     with SessionLocal() as db:
         doc = db.get(Document, doc_id)
-        assert doc.file_path == storage.DATABASE_PDF
+        assert doc.file_path == (storage.OBJECT_PDF if storage.object_enabled() else storage.DATABASE_PDF)
+        if storage.object_enabled():
+            assert db.get(DocumentAsset, (doc_id, storage.PDF_KEY)) is None
         assert storage.get_asset(db, doc_id, storage.PDF_KEY) == sample_pdf.read_bytes()
         with storage.pdf_source(db, doc) as path, pymupdf.open(path) as pdf:
             image = pdf[0].get_pixmap(dpi=20).tobytes("png")
@@ -35,3 +37,6 @@ def test_database_pdf_and_figure_survive_without_files(client, admin_headers, sa
     with SessionLocal() as db:
         assert db.get(DocumentAsset, (doc_id, storage.PDF_KEY)) is None
         assert db.get(DocumentAsset, (doc_id, key)) is None
+    if storage.object_enabled():
+        assert storage._get_object(doc_id, storage.PDF_KEY) is None
+        assert storage._get_object(doc_id, key) is None

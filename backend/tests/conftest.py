@@ -52,13 +52,47 @@ def make_pdf(path: Path, pages: list[str] = SAMPLE_PAGES) -> Path:
 
 @pytest.fixture(scope="session")
 def client():
+    from app import storage
     from app.db import Base, engine
     from app.main import app
 
     Base.metadata.drop_all(engine)
 
-    with TestClient(app) as c:
-        yield c
+    # In S3 mode, exercise the real API/pipeline with an in-memory S3 client.
+    # No credentials or external bucket are needed for the regression suite.
+    with pytest.MonkeyPatch.context() as patch:
+        if storage.object_enabled():
+            from io import BytesIO
+            from botocore.exceptions import ClientError
+
+            class FakeS3:
+                def __init__(self):
+                    self.objects = {}
+
+                def put_object(self, *, Bucket, Key, Body, ContentType):
+                    self.objects[(Bucket, Key)] = Body
+
+                def get_object(self, *, Bucket, Key):
+                    try:
+                        return {"Body": BytesIO(self.objects[(Bucket, Key)])}
+                    except KeyError:
+                        raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+
+                def get_paginator(self, operation):
+                    assert operation == "list_objects_v2"
+                    return self
+
+                def paginate(self, *, Bucket, Prefix):
+                    yield {"Contents": [{"Key": key} for bucket, key in self.objects
+                                         if bucket == Bucket and key.startswith(Prefix)]}
+
+                def delete_object(self, *, Bucket, Key):
+                    self.objects.pop((Bucket, Key), None)
+
+            fake = FakeS3()
+            patch.setattr(storage, "object_client", lambda: fake)
+        with TestClient(app) as c:
+            yield c
 
 
 @pytest.fixture(scope="session")
