@@ -41,7 +41,7 @@ uvicorn app.main:app --reload   # EMBEDDED_WORKER=true runs extraction in-proces
 # 3. Frontend
 cd ../frontend
 npm install
-cp .env.example .env.local
+printf "NEXT_PUBLIC_API_URL=http://localhost:8000\n" > .env.local
 npm run dev
 ```
 
@@ -85,7 +85,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design. In short:
 ## Testing
 
 ```bash
-cd backend && pytest                       # SQLite
+cd backend && pytest                       # SQLite, disk storage
+STORAGE_BACKEND=database pytest             # SQLite, persistent database file storage
 TEST_DATABASE_URL=postgresql+psycopg://exam:exam@localhost:5432/exam_test pytest   # Postgres (wipes it)
 cd frontend && npx tsc --noEmit && npm run lint && npm run build
 ```
@@ -97,13 +98,14 @@ grading/analytics → PYQ bank → dashboard → permissions.
 ## Deploying
 
 Frontend on Vercel, backend on Render: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). The API cannot run
-on Vercel — it needs a long-lived process and a persistent disk for PDFs and figures.
+as a normal Vercel function without an architectural redesign — it needs a long-lived extraction worker.
+The included free-tier Render blueprint uses PostgreSQL-backed storage for PDFs and figures.
 
 ## Production notes
 
 - Run extraction workers separately: `python -m app.worker`. They claim jobs with
   `SELECT … FOR UPDATE SKIP LOCKED`, so you can run as many as you like against one Postgres.
-- Storage is local disk (`app/storage.py`); swap in S3/GCS before running multiple API hosts.
+- Local development uses disk storage. The free-tier Render blueprint uses `STORAGE_BACKEND=database`; monitor database storage usage and move large document collections to object storage.
 - Tables are created with `create_all` on startup; add Alembic migrations before the first schema change
   in production.
 - Set a strong `JWT_SECRET`, real admin credentials and `CORS_ORIGINS`.

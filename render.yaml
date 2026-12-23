@@ -1,73 +1,48 @@
-# Render blueprint: API + extraction worker + Postgres.
-# Create it from the Render dashboard with "New > Blueprint" after pushing this repo to GitHub.
-#
-# The frontend is NOT here: it goes to Vercel (see docs/DEPLOYMENT.md).
-#
-# Why one service instead of the separate `worker` in docker-compose.yml: a Render disk attaches to a
-# single service, and both the API and the worker read and write the same storage (uploaded PDFs,
-# cropped figures served at /files). So extraction runs in-process via EMBEDDED_WORKER. To scale
-# extraction onto its own service later, move app/storage.py to S3/GCS first, then drop the disk.
-
-# No `databases:` block: Postgres is hosted on Neon, whose free tier does not expire the way
-# Render's does. Paste the Neon connection string into DATABASE_URL when Render prompts for it.
-
+# Free-tier deployment: PostgreSQL persists PDFs and cropped figures.
+# Configure DATABASE_URL, GEMINI_API_KEY, ADMIN_EMAIL, ADMIN_PASSWORD, and CORS_ORIGINS in Render.
 services:
   - type: web
     name: examforge-api
     runtime: docker
     rootDir: backend
     dockerfilePath: ./Dockerfile
-    # Match the Neon project's region (AWS US East 2, Ohio). A cross-region database adds
-    # latency to every query, and this app makes many small ones per page.
     region: ohio
-    plan: starter # a disk requires a paid instance type; `free` has no persistent storage
+    plan: free
     healthCheckPath: /api/health
-    disk:
-      name: examforge-storage
-      mountPath: /data
-      sizeGB: 5
     envVars:
-      # Neon connection string, from the Neon dashboard. Either the `postgresql://` or the
-      # `postgres://` form works: app/config.py rewrites it to the psycopg 3 driver, and the
-      # `?sslmode=require` query is preserved. Prefer Neon's DIRECT (non-pooler) string — this is a
-      # long-lived process with its own SQLAlchemy pool, not a serverless function.
       - key: DATABASE_URL
         sync: false
       - key: JWT_SECRET
-        generateValue: true # Render generates a strong secret on first deploy
+        generateValue: true
+      - key: STORAGE_BACKEND
+        value: database
       - key: STORAGE_DIR
-        value: /data
+        value: /tmp/examforge
       - key: EMBEDDED_WORKER
         value: "true"
-      # Two workers so a second upload starts straight away instead of queuing behind the first.
-      # Each concurrently extracting paper holds its own PyMuPDF pages plus EXTRACTION_CONCURRENCY
-      # model calls, so this needs RAM: on the free 512 MB instance two papers at once can be
-      # OOM-killed. Drop back to "1", or move to a larger instance, if the service restarts.
       - key: WORKER_COUNT
-        value: "2"
-      # Your Vercel URL. Comma-separated for several origins. Set after the frontend is deployed.
+        value: "1"
+      - key: MAX_UPLOAD_MB
+        value: "25"
       - key: CORS_ORIGINS
         sync: false
       - key: EXTRACTION_PROVIDER
         value: gemini
       - key: GEMINI_API_KEY
-        sync: false # set in the Render dashboard; never commit this
-      # gemini-2.5-* is retired for new API keys (404). Free-tier keys also have no Pro quota (429),
-      # so verification uses Flash too. Raise GEMINI_VERIFY_MODEL to a Pro model on a paid key.
+        sync: false
       - key: GEMINI_MODEL
         value: gemini-3.5-flash
       - key: GEMINI_VERIFY_MODEL
         value: gemini-3.5-flash
-      # Tried in order on 429/503. Gemini returns 503 under load, so a chain matters.
       - key: GEMINI_FALLBACK_MODELS
         value: '["gemini-flash-latest","gemini-3.1-flash-lite"]'
       - key: PAGES_PER_CHUNK
         value: "2"
       - key: EXTRACTION_CONCURRENCY
-        value: "4"
+        value: "1"
       - key: EXTRACTION_LANGUAGE
         value: English
       - key: ADMIN_EMAIL
-        sync: false # your real admin email
+        sync: false
       - key: ADMIN_PASSWORD
-        sync: false # your real admin password
+        sync: false
