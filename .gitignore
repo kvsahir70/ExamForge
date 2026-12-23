@@ -1,0 +1,26 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+backend/storage/
+node_modules/
+frontend/.next/
+frontend/out/
+*.log
+.DS_Store
+.env*.local
+
+# local SQLite database (dev only; Postgres is used in production)
+backend/exam.db
+backend/exam.db.bak
+
+# deployment tokens (never commit)
+.deploy.env
+
+# every local env file (real secrets); the committed templates are re-included below
+.env
+.env.*
+!.env.example
+!*/.env.example
+PRODUCTION-CREDENTIALS.txt
