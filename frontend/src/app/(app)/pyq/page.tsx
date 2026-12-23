@@ -455,7 +455,7 @@ function PyqBody() {
     scope = { kind: "exam", id, name: match?.name ?? "Workspace" };
   }
 
-  return <PyqLibrary key={exam ?? "search"} scope={scope} initialSearch={search} onBack={back} />;
+  return <PyqLibrary key={JSON.stringify([exam, search])} scope={scope} initialSearch={search} onBack={back} />;
 }
 
 export default function PyqPage() {
