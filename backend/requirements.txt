@@ -8,3 +8,4 @@ PyJWT==2.15.1
 python-multipart==0.0.32
 pymupdf==1.28.2
 google-genai==2.26.0
+boto3==1.45.7
