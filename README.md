@@ -111,3 +111,11 @@ The included free-tier Render blueprint uses private S3-compatible object storag
   in production.
 - Set a strong `JWT_SECRET`, real admin credentials and `CORS_ORIGINS`.
 - Gemini model names are configurable; pick the newest Flash/Pro models available to your key.
+
+
+## Live deployment
+
+- Web app: https://examforge-neon.vercel.app/
+- API health: https://examforge-api-jn48.onrender.com/api/health
+
+The free Render instance can take time to wake after inactivity. Wait for the API health check before signing in or uploading a PDF.
