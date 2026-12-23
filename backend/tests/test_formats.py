@@ -6,6 +6,7 @@ the end, separate solution PDFs in several layouts, multi-page explanations, sca
 merge rules that keep content from being invented, split or lost.
 """
 
+from itertools import groupby
 from pathlib import Path
 
 import pymupdf
@@ -30,7 +31,14 @@ def _write(page, x, y, text, size=10):
         if not HINDI_FONT.exists():
             pytest.skip("no Devanagari font on this machine")
         page.insert_font(fontname="hi", fontfile=str(HINDI_FONT))
-        page.insert_text((x, y), text, fontname="hi", fontsize=size)
+        # Some Devanagari fonts lack Latin glyphs. Keep question numbers,
+        # option letters and punctuation readable in the generated PDF.
+        font = pymupdf.Font(fontfile=str(HINDI_FONT))
+        latin = pymupdf.Font("helv")
+        for hindi, chars in groupby(text, key=lambda c: "\u0900" <= c <= "\u097f"):
+            run = "".join(chars)
+            page.insert_text((x, y), run, fontname="hi" if hindi else "helv", fontsize=size)
+            x += (font if hindi else latin).text_length(run, fontsize=size)
     else:
         page.insert_text((x, y), text, fontsize=size)
 
