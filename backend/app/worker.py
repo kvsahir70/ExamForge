@@ -38,16 +38,9 @@ def channel():
 
 
 def notify():
-    try:
-        req = Request(
-            channel(), data=b"wake", headers={"Cache": "no", "Firebase": "no"}
-        )
-        with urlopen(req, timeout=5) as response:
-            response.read(4096)
-    except Exception as exc:
-        log.warning(
-            "Wake delivery unavailable (%s), retaining backup", type(exc).__name__
-        )
+    req = Request(channel(), data=b"wake", headers={"Cache": "no", "Firebase": "no"})
+    with urlopen(req, timeout=5) as response:
+        response.read(4096)
 
 
 def listen(signal, stop, report):
@@ -112,6 +105,9 @@ def claim_next(*, dell=False, backup=False):
         job.stats = {"monitor": info}
         jid = job.id
         db.commit()
+        if backup:
+            log.warning("Render backup claimed job %s after %ss, takeovers=%s",
+                        jid, info["queue_s"], info["takeovers"])
         LOCAL.__dict__.setdefault("claims", {})[jid] = token
         return jid
 
@@ -347,20 +343,67 @@ def queued(db, ctx, instances):
 # Wake immediately even when Render's single processing thread is occupied.
 _signal_lock = threading.Lock()
 _recent = {}
+_next_send = 0.0
+_in_flight = False
+
+
+def _deliver():
+    global _next_send, _in_flight
+    delay = 10
+    try:
+        notify()
+    except Exception as exc:
+        code = getattr(exc, "code", None)
+        delay = 6
+        if code == 429:
+            delay = 20
+        elif code in (400, 401, 403, 404):
+            delay = GRACE
+        headers = getattr(exc, "headers", None)
+        retry = headers.get("Retry-After") if headers else None
+        if retry:
+            try:
+                from email.utils import parsedate_to_datetime
+                wait = int(retry) if retry.isdigit() else parsedate_to_datetime(retry).timestamp() - time.time()
+                delay = max(delay, wait)
+            except (TypeError, ValueError, OverflowError, AttributeError):
+                pass
+        log.warning("Dell wake failed: %s HTTP %s, next eligible in %.0fs",
+                    type(exc).__name__, code or "-", delay)
+    finally:
+        with _signal_lock:
+            _next_send = time.monotonic() + delay
+            _in_flight = False
 
 
 def signal_queue(ids):
+    """Retry only while the existing queue scan still sees unclaimed work."""
+    global _in_flight
     if not channel():
         return
     with _signal_lock:
         now = time.monotonic()
         for key in list(_recent):
-            if now - _recent[key] > 90:
+            if now - _recent[key][0] > 120:
                 del _recent[key]
-        if not set(ids).difference(_recent):
+        if _in_flight or now < _next_send:
             return
-        _recent.update(dict.fromkeys(ids, now))
-    threading.Thread(target=notify, daemon=True).start()
+        eligible = []
+        for key in set(ids):
+            first, count = _recent.get(key, (now, 0))
+            if count < 4 and now-first < GRACE-5:
+                eligible.append((key, first, count+1))
+        if not eligible:
+            return
+        for key, first, count in eligible:
+            _recent[key] = (first, count)
+        _in_flight = True
+    try:
+        threading.Thread(target=_deliver, daemon=True).start()
+    except Exception:
+        with _signal_lock:
+            _in_flight = False
+        raise
 
 
 def committed(db):
@@ -375,7 +418,6 @@ def committed(db):
 
 def run_forever(stop=None, poll_seconds=2.0):
     stop = stop or threading.Event()
-    sent = set()
     last_sweep = 0
     while not stop.is_set():
         WAKE.clear()
@@ -394,9 +436,7 @@ def run_forever(stop=None, poll_seconds=2.0):
                 for r in rows
                 if r.status == JobStatus.queued and r.stage != "backup"
             }
-            sent.intersection_update(waiting)
-            if waiting - sent and channel():
-                sent.update(waiting)
+            if waiting and channel():
                 signal_queue(waiting)
             if any(r.status == JobStatus.queued for r in rows):
                 jid = claim_next(backup=bool(channel()))
