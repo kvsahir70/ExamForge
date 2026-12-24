@@ -1,133 +1,447 @@
-"""Extraction worker.
+"""Shared extraction worker. PostgreSQL is authoritative, ntfy only wakes a listener."""
 
-Jobs are rows in `extraction_jobs`; workers claim them with `SELECT ... FOR UPDATE SKIP LOCKED`,
-so any number of worker processes can run side by side against one Postgres with no broker.
-
-    python -m app.worker
-"""
-
+import hmac
+import json
 import logging
-import os
-import socket
+import secrets
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
+from urllib.request import Request, urlopen
 
-from sqlalchemy import select, update
+from sqlalchemy import event, func, select
+from sqlalchemy.orm import Session
 
+from app.config import get_settings
 from app.db import SessionLocal
 from app.extraction.pipeline import JobCanceled, run_job
+from app.extraction.providers import GeminiProvider, build_provider
 from app.models import ExtractionJob, JobStatus
 
 log = logging.getLogger("worker")
-WORKER_ID = f"{socket.gethostname()}:{os.getpid()}"
-STALE_AFTER = timedelta(hours=1)
+GRACE = 45
+HEARTBEAT = 20
+LEASE = 180
+WAKE = threading.Event()
+LOCAL = threading.local()
+J = ExtractionJob
 
 
-def claim_next() -> int | None:
+def channel():
+    """Domain-separated opaque rendezvous. No database URL or key sent to ntfy."""
+    s = get_settings()
+    if s.storage_backend != "s3" or not s.s3_secret_access_key:
+        return None
+    key = s.s3_secret_access_key.encode()
+    purpose = ("examforge-wake-v1/" + s.s3_bucket).encode()
+    return "https://ntfy.sh/ef-" + hmac.digest(key, purpose, "sha256").hex()[:40]
+
+
+def notify():
+    try:
+        req = Request(
+            channel(), data=b"wake", headers={"Cache": "no", "Firebase": "no"}
+        )
+        with urlopen(req, timeout=5) as response:
+            response.read(4096)
+    except Exception as exc:
+        log.warning(
+            "Wake delivery unavailable (%s), retaining backup", type(exc).__name__
+        )
+
+
+def listen(signal, stop, report):
+    """No polling Neon while idle. No commands or parameters accepted over this channel."""
+    pause = 3
+    last = -60
+    while not stop.is_set():
+        try:
+            with urlopen(channel() + "/json", timeout=110) as stream:
+                report("Wake channel connected")
+                pause = 3
+                for line in stream:
+                    if stop.is_set():
+                        return
+                    msg = json.loads(line)
+                    if (
+                        msg.get("event") == "message"
+                        and msg.get("message") == "wake"
+                        and time.monotonic() - last >= 5
+                    ):
+                        signal.set()
+                        last = time.monotonic()
+        except Exception as exc:
+            report("Wake reconnect: " + type(exc).__name__)
+        stop.wait(pause)
+        pause = min(pause * 2, 30)
+
+
+def _utc(value):
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value
+
+
+def _clock(db):
+    return _utc(db.scalar(select(func.now())))
+
+
+def claim_next(*, dell=False, backup=False):
+    """Reserve each new job for the laptop before allowing Render to claim it."""
     with SessionLocal() as db:
+        now = _clock(db)
+        stmt = select(J).where(J.status == JobStatus.queued)
+        if backup:
+            stmt = stmt.where(J.created_at <= now - timedelta(seconds=GRACE))
+        if dell:
+            stmt = stmt.where(J.stage != "backup")
         job = db.scalars(
-            select(ExtractionJob)
-            .where(ExtractionJob.status == JobStatus.queued)
-            .order_by(ExtractionJob.id)
-            .limit(1)
-            .with_for_update(skip_locked=True)
+            stmt.order_by(J.id).limit(1).with_for_update(skip_locked=True)
         ).first()
         if job is None:
             return None
-        job.status = JobStatus.running
-        job.worker_id = WORKER_ID
-        job.started_at = datetime.now(timezone.utc)
+        name = "Dell" if dell else "Render"
+        token = ("Dell7420:" if dell else "Render:") + secrets.token_hex(12)
+        prior = (job.stats or {}).get("monitor", {})
+        info = {
+            "worker": name,
+            "heartbeat": now.timestamp(),
+            "queue_s": max(0, int((now - _utc(job.created_at)).total_seconds())),
+            "takeovers": prior.get("takeovers", 0),
+        }
+        job.status, job.worker_id, job.started_at = JobStatus.running, token, now
         job.stage, job.progress, job.error = "starting", 0.0, None
+        job.stats = {"monitor": info}
+        jid = job.id
         db.commit()
-        return job.id
+        LOCAL.__dict__.setdefault("claims", {})[jid] = token
+        return jid
 
 
-def process(job_id: int) -> None:
-    with SessionLocal() as db:
-        job = db.get(ExtractionJob, job_id)
+class Monitor:
+    def __init__(self, info):
+        self.lock = threading.RLock()
+        self.local = threading.local()
+        self.info = dict(info)
+        self.stage = "starting"
+        self.times = {}
+        self.active = {}
+        self.history = []
+        self.count = self.retries = self.errors = 0
+        self.since = self.start = time.monotonic()
+
+    def change(self, stage):
+        with self.lock:
+            if self.stage != stage:
+                t = time.monotonic()
+                self.times[self.stage] = self.times.get(self.stage, 0) + t - self.since
+                self.since, self.stage = t, stage
+
+    def snapshot(self, now):
+        with self.lock:
+            t = time.monotonic()
+            stages = dict(self.times)
+            stages[self.stage] = stages.get(self.stage, 0) + t - self.since
+            return dict(
+                self.info,
+                heartbeat=now.timestamp(),
+                elapsed_s=round(t - self.start, 1),
+                stage=self.stage,
+                stages={k: round(v, 2) for k, v in stages.items()},
+                calls=self.count,
+                retries=self.retries,
+                errors=self.errors,
+                active=[
+                    dict(item, seconds=round(t - began, 1))
+                    for began, item in self.active.values()
+                ],
+                recent=self.history[-30:],
+            )
+
+    def attach(self, provider):
+        if not isinstance(provider, GeminiProvider):
+            return
+        original = provider._generate
+        generate = provider.client.models.generate_content
+
+        def logical(model, contents, schema, *args, **kwargs):
+            self.local.kind = schema.__name__
+            self.local.attempt = 0
+            if self.local.kind == "ChunkExtraction" and self.stage == "profiling":
+                self.change("extracting")
+            return original(model, contents, schema, *args, **kwargs)
+
+        def timed(*args, **kwargs):
+            self.local.attempt = getattr(self.local, "attempt", 0) + 1
+            began = time.monotonic()
+            with self.lock:
+                self.count += 1
+                self.retries += int(self.local.attempt > 1)
+                n = self.count
+                item = {
+                    "call": n,
+                    "model": kwargs.get("model", ""),
+                    "kind": getattr(self.local, "kind", ""),
+                    "attempt": self.local.attempt,
+                }
+                self.active[n] = (began, item)
+            result = "ok"
+            try:
+                return generate(*args, **kwargs)
+            except Exception as exc:
+                code = getattr(exc, "code", None)
+                result = str(code) if isinstance(code, int) else type(exc).__name__
+                raise
+            finally:
+                with self.lock:
+                    self.active.pop(n, None)
+                    self.errors += int(result != "ok")
+                    self.history.append(
+                        dict(
+                            item,
+                            result=result,
+                            seconds=round(time.monotonic() - began, 2),
+                        )
+                    )
+
+        provider._generate = logical
+        provider.client.models.generate_content = timed
+
+
+class LostLease(Exception):
+    pass
+
+
+def owner(db, jid, token):
+    row = db.execute(
+        select(J.worker_id, J.status).where(J.id == jid).with_for_update()
+    ).first()
+    return row and row.worker_id == token and row.status == JobStatus.running
+
+
+def beat(jid, token, monitor, stop):
+    while not stop.wait(HEARTBEAT):
         try:
-            run_job(db, job)
-            job.status, job.stage, job.progress = JobStatus.completed, "done", 1.0
-        except JobCanceled as exc:
-            # Asked for, not a failure: leave the row canceled and free the worker.
-            log.info("Job %s canceled (%s)", job_id, exc)
-            db.rollback()
-            job = db.get(ExtractionJob, job_id)
-            if job is None:  # the document was deleted outright
-                return
-            job.status, job.stage, job.error = JobStatus.canceled, "canceled", None
+            with SessionLocal() as db:
+                job = db.scalar(
+                    select(J).where(J.id == jid).with_for_update(skip_locked=True)
+                )
+                if job is None:
+                    continue
+                if job.worker_id != token or job.status != JobStatus.running:
+                    return
+                job.stats = dict(job.stats or {}, monitor=monitor.snapshot(_clock(db)))
+                if job.stage == "profiling" and monitor.stage == "extracting":
+                    job.stage, job.progress = "extracting", 0.10
+                db.commit()
         except Exception as exc:
-            log.exception("Job %s failed", job_id)
-            db.rollback()
-            job = db.get(ExtractionJob, job_id)
-            if job is None:  # the document was deleted while this job ran
-                log.info("Job %s vanished mid-run; its document was deleted", job_id)
-                return
-            job.status, job.error = JobStatus.failed, f"{type(exc).__name__}: {exc}"[:4000]
-        job.finished_at = datetime.now(timezone.utc)
-        db.commit()
+            log.warning("Heartbeat %s: %s", jid, type(exc).__name__)
 
 
-def requeue_stale() -> None:
-    """Put back jobs whose worker died mid-run."""
-    cutoff = datetime.now(timezone.utc) - STALE_AFTER
+def process(job_id):
+    expected = getattr(LOCAL, "claims", {}).pop(job_id, None)
     with SessionLocal() as db:
-        db.execute(
-            update(ExtractionJob)
-            .where(ExtractionJob.status == JobStatus.running, ExtractionJob.started_at < cutoff)
-            .values(status=JobStatus.queued, stage="requeued")
+        job = db.get(J, job_id)
+        if not job or job.status != JobStatus.running:
+            return
+        token = job.worker_id
+        if expected != token or not token:
+            return
+        monitor = Monitor((job.stats or {}).get("monitor", {}))
+        stop = threading.Event()
+
+        @event.listens_for(db, "before_commit")
+        def guard(session):
+            # Lock/check before every pipeline commit, including automatic publishing.
+            if not owner(session, job_id, token):
+                raise LostLease()
+            monitor.change(job.stage)
+            job.stats = dict(job.stats or {}, monitor=monitor.snapshot(_clock(session)))
+
+        pulse = threading.Thread(
+            target=beat, args=(job_id, token, monitor, stop), daemon=True
         )
+        pulse.start()
+        try:
+            try:
+                db.rollback()
+                provider = build_provider(get_settings())
+                monitor.attach(provider)
+                run_job(db, job, provider=provider)
+                job.status, job.stage, job.progress = JobStatus.completed, "done", 1.0
+            except (LostLease, JobCanceled):
+                db.rollback()
+                return
+            except Exception as exc:
+                db.rollback()
+                if not owner(db, job_id, token):
+                    return
+                log.error("Job %s failed (%s)", job_id, type(exc).__name__)
+                job.status, job.error = (
+                    JobStatus.failed,
+                    f"{type(exc).__name__}: {exc}"[:4000],
+                )
+            job.finished_at = datetime.now(UTC)
+            db.commit()
+        except LostLease:
+            db.rollback()
+        finally:
+            stop.set()
+            event.remove(db, "before_commit", guard)
+            with SessionLocal() as closing:
+                closing.query(J).filter(
+                    J.id == job_id,
+                    J.worker_id == token,
+                    J.status == JobStatus.canceled,
+                    J.finished_at.is_(None),
+                ).update({"finished_at": datetime.now(UTC)})
+                closing.commit()
+
+
+def requeue_stale():
+    with SessionLocal() as db:
+        now = _clock(db)
+        for job in db.scalars(
+            select(J)
+            .where(J.status == JobStatus.running)
+            .with_for_update(skip_locked=True)
+        ):
+            info = (job.stats or {}).get("monitor", {})
+            last = info.get("heartbeat")
+            if last is None:
+                if not job.started_at or now - _utc(job.started_at) < timedelta(
+                    hours=1
+                ):
+                    continue
+            elif now.timestamp() - last < LEASE:
+                continue
+            if (job.stats or {}).get("saved") is not None or "applied" in (
+                job.stats or {}
+            ):
+                job.status, job.progress, job.stage, job.finished_at = (
+                    JobStatus.completed,
+                    1.0,
+                    "done",
+                    now,
+                )
+                continue
+            info = dict(info, takeovers=info.get("takeovers", 0) + 1)
+            if info["takeovers"] > 2:
+                job.status, job.error, job.finished_at = (
+                    JobStatus.failed,
+                    "Worker disconnected repeatedly",
+                    now,
+                )
+            else:
+                job.status, job.stage, job.worker_id = JobStatus.queued, "backup", None
+                job.progress = 0
+            job.stats = {"monitor": info}
         db.commit()
 
 
-def run_forever(stop: threading.Event | None = None, poll_seconds: float = 2.0) -> None:
-    log.info("Worker %s started", WORKER_ID)
-    last_sweep = 0.0
-    while not (stop and stop.is_set()):
-        if time.monotonic() - last_sweep > 300:
-            requeue_stale()
-            last_sweep = time.monotonic()
-        job_id = claim_next()
-        if job_id is None:
-            time.sleep(poll_seconds)
-            continue
-        log.info("Processing job %s", job_id)
-        process(job_id)
+def queued(db, ctx, instances):
+    if any(isinstance(obj, J) for obj in db.new):
+        db.info.setdefault("wake_extraction", []).extend(
+            obj for obj in db.new if isinstance(obj, J)
+        )
 
 
-def start_embedded(count: int | None = None) -> threading.Event:
-    """Run worker threads inside the API process.
+# Wake immediately even when Render's single processing thread is occupied.
+_signal_lock = threading.Lock()
+_recent = {}
 
-    `count` threads each claim their own job, so a second upload starts straight away instead of
-    queuing behind the first. They share one stop event."""
-    from app.config import get_settings
 
+def signal_queue(ids):
+    if not channel():
+        return
+    with _signal_lock:
+        now = time.monotonic()
+        for key in list(_recent):
+            if now - _recent[key] > 90:
+                del _recent[key]
+        if not set(ids).difference(_recent):
+            return
+        _recent.update(dict.fromkeys(ids, now))
+    threading.Thread(target=notify, daemon=True).start()
+
+
+def committed(db):
+    jobs = db.info.pop("wake_extraction", [])
+    if jobs:
+        WAKE.set()
+        try:
+            signal_queue([j.id for j in jobs])
+        except Exception:
+            log.warning("Wake unavailable, continuing with backup")
+
+
+def run_forever(stop=None, poll_seconds=2.0):
+    stop = stop or threading.Event()
+    sent = set()
+    last_sweep = 0
+    while not stop.is_set():
+        WAKE.clear()
+        try:
+            if time.monotonic() - last_sweep >= 30 or not last_sweep:
+                requeue_stale()
+                last_sweep = time.monotonic()
+            with SessionLocal() as db:
+                rows = db.execute(
+                    select(J.id, J.stage, J.status).where(
+                        J.status.in_([JobStatus.queued, JobStatus.running])
+                    )
+                ).all()
+            waiting = {
+                r.id
+                for r in rows
+                if r.status == JobStatus.queued and r.stage != "backup"
+            }
+            sent.intersection_update(waiting)
+            if waiting - sent and channel():
+                sent.update(waiting)
+                signal_queue(waiting)
+            if any(r.status == JobStatus.queued for r in rows):
+                jid = claim_next(backup=bool(channel()))
+                if jid is not None:
+                    process(jid)
+                    continue
+                delay = poll_seconds
+            else:
+                delay = (
+                    20
+                    if rows
+                    else (
+                        1800
+                        if stop is not None
+                        and event.contains(Session, "after_commit", committed)
+                        else poll_seconds
+                    )
+                )
+            WAKE.wait(delay)
+        except Exception as exc:
+            log.warning("Worker retry: %s", type(exc).__name__)
+            stop.wait(10)
+
+
+def start_embedded(count=None):
+    if not event.contains(Session, "before_flush", queued):
+        event.listen(Session, "before_flush", queued)
+        event.listen(Session, "after_commit", committed)
+        event.listen(
+            Session, "after_rollback", lambda db: db.info.pop("wake_extraction", None)
+        )
+    count = max(1, count or get_settings().worker_count)
     stop = threading.Event()
-    count = count if count is not None else max(1, get_settings().worker_count)
-    for n in range(count):
+    for i in range(count):
         threading.Thread(
-            target=run_forever, args=(stop,), daemon=True, name=f"extraction-worker-{n + 1}"
+            target=run_forever,
+            args=(stop,),
+            daemon=True,
+            name=f"extraction-worker-{i + 1}",
         ).start()
-    log.info("Started %d embedded extraction worker(s)", count)
     return stop
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     from app.db import Base, engine
 
-    Base.metadata.create_all(engine)  # in case the worker starts before the API
-
-    from app.config import get_settings
-
-    count = max(1, get_settings().worker_count)
-    if count == 1:
-        run_forever()
-    else:
-        stop = start_embedded(count)
-        try:
-            while True:
-                time.sleep(1)
-        except KeyboardInterrupt:
-            stop.set()
+    Base.metadata.create_all(engine)
+    run_forever(poll_seconds=2)
