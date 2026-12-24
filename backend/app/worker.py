@@ -341,6 +341,68 @@ def queued(db, ctx, instances):
 
 
 # Wake immediately even when Render's single processing thread is occupied.
+MARKER = "worker-signals/dell-v1.bin"
+
+
+def marker_client():
+    import boto3
+    from botocore.config import Config
+    s = get_settings()
+    return boto3.client(
+        "s3", endpoint_url=s.s3_endpoint_url, region_name=s.s3_region,
+        aws_access_key_id=s.s3_access_key_id, aws_secret_access_key=s.s3_secret_access_key,
+        config=Config(signature_version="s3v4", s3={"addressing_style": "path"},
+                      request_checksum_calculation="when_required",
+                      response_checksum_validation="when_required",
+                      connect_timeout=3, read_timeout=5, retries={"max_attempts": 0}),
+    )
+
+
+_marker_lock = threading.Lock()
+_marker_seen = {}
+_marker_busy = False
+_marker_wait = 0.0
+
+
+def _put_marker(keys):
+    global _marker_busy, _marker_wait
+    success = False
+    try:
+        marker_client().put_object(Bucket=get_settings().s3_bucket, Key=MARKER,
+                                   Body=secrets.token_bytes(16), ContentType="application/octet-stream")
+        success = True
+        log.info("Dell storage wake sent")
+    except Exception as exc:
+        log.warning("Dell storage wake failed (%s)", type(exc).__name__)
+    finally:
+        with _marker_lock:
+            now = time.monotonic()
+            if success:
+                _marker_seen.update(dict.fromkeys(keys, now))
+            else:
+                _marker_wait = now + 6
+            _marker_busy = False
+
+
+def storage_signal(ids):
+    global _marker_busy
+    with _marker_lock:
+        now = time.monotonic()
+        for key, sent in list(_marker_seen.items()):
+            if now - sent > 120:
+                del _marker_seen[key]
+        keys = set(ids).difference(_marker_seen)
+        if not keys or _marker_busy or now < _marker_wait:
+            return
+        _marker_busy = True
+    try:
+        threading.Thread(target=_put_marker, args=(keys,), daemon=True).start()
+    except Exception:
+        with _marker_lock:
+            _marker_busy = False
+        log.warning("Storage wake thread unavailable")
+
+
 _signal_lock = threading.Lock()
 _recent = {}
 _next_send = 0.0
@@ -381,6 +443,7 @@ def signal_queue(ids):
     global _in_flight
     if not channel():
         return
+    storage_signal(ids)
     with _signal_lock:
         now = time.monotonic()
         for key in list(_recent):
